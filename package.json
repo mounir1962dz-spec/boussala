@@ -1,0 +1,21 @@
+{
+  "name": "boussala",
+  "version": "1.0.0",
+  "description": "BOUSSALA (بوصلة) — منصة رقمية موحدة للإشراف الأكاديمي: طالب، مشرف، إدارة، مكتبة",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test test/api.test.js"
+  },
+  "keywords": [
+    "academic-supervision",
+    " thesis",
+    "rtl",
+    "arabic"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
