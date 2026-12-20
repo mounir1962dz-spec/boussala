@@ -1,48 +1,25 @@
+'use strict';
+const { setupEnv, makeClient, TEST_PASSWORD, fakeWebm } = require('./_harness');
+
+setupEnv();
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-
-process.env.BOUSSALA_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'boussala-test-'));
 const { createApp } = require('../server');
 
 let server;
 let base;
+const { raw, login, call } = makeClient(() => base);
 
 before(async () => {
-  const app = createApp();
-  await new Promise((resolve) => { server = app.listen(0, resolve); });
+  await new Promise((resolve) => { server = createApp().listen(0, resolve); });
   base = `http://127.0.0.1:${server.address().port}`;
 });
-
 after(() => server.close());
 
-async function login(username, password = '123456') {
-  const res = await fetch(`${base}/api/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const data = await res.json();
-  return { status: res.status, data, token: data.token };
-}
-
-async function call(token, method, pathName, body) {
-  const res = await fetch(`${base}/api${pathName}`, {
-    method,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => null);
-  return { status: res.status, data };
-}
-
 test('health endpoint', async () => {
-  const res = await fetch(`${base}/api/health`);
+  const res = await raw('GET', '/api/health');
   assert.strictEqual(res.status, 200);
-  const data = await res.json();
-  assert.strictEqual(data.ok, true);
+  assert.strictEqual(res.data.ok, true);
 });
 
 test('login rejects wrong password and accepts demo account', async () => {
@@ -52,10 +29,11 @@ test('login rejects wrong password and accepts demo account', async () => {
   assert.strictEqual(good.status, 200);
   assert.strictEqual(good.data.user.role, 'student');
   assert.strictEqual(good.data.user.password, undefined);
+  assert.strictEqual(good.data.user.passwordHash, undefined);
 });
 
-test('auth me and protected routes require token', async () => {
-  const noToken = await fetch(`${base}/api/dashboard`);
+test('auth me and protected routes require authentication', async () => {
+  const noToken = await raw('GET', '/api/dashboard');
   assert.strictEqual(noToken.status, 401);
   const { token } = await login('nour');
   const me = await call(token, 'GET', '/auth/me');
@@ -87,17 +65,17 @@ test('messages workflow between student and supervisor', async () => {
 
 test('voice note message is stored and playable', async () => {
   const student = await login('nour');
-  const bytes = Buffer.from('fake-audio-content');
+  const bytes = fakeWebm();
   const sent = await call(student.token, 'POST', '/messages', {
     to: 'u_sup1',
-    audio: { data: bytes.toString('base64'), mime: 'audio/webm' },
+    audio: { data: bytes.toString('base64'), mime: 'audio/webm;codecs=opus', duration: 4 },
   });
   assert.strictEqual(sent.status, 201);
   assert.ok(sent.data.audioUrl);
-  const res = await fetch(`${base}${sent.data.audioUrl}?token=${student.token}`);
+  const res = await fetch(`${base}${sent.data.audioUrl}`, { headers: { Authorization: `Bearer ${student.token}` } });
   assert.strictEqual(res.status, 200);
-  const received = Buffer.from(await res.arrayBuffer());
-  assert.ok(received.equals(bytes));
+  assert.strictEqual(res.headers.get('content-type'), 'audio/webm');
+  assert.ok(Buffer.from(await res.arrayBuffer()).equals(bytes));
 });
 
 test('meeting request, confirmation and cancellation', async () => {
@@ -114,7 +92,7 @@ test('meeting request, confirmation and cancellation', async () => {
   assert.strictEqual(cancel.data.status, 'cancelled');
 });
 
-test('chapter workflow: draft, submit, corrections, resubmit, approve', async () => {
+test('chapter workflow: draft, submit, corrections, edit, resubmit, approve', async () => {
   const student = await login('nour');
   const supervisor = await login('boussanan');
   const otherSupervisor = await login('bichi');
@@ -122,7 +100,7 @@ test('chapter workflow: draft, submit, corrections, resubmit, approve', async ()
   const created = await call(student.token, 'POST', '/chapters', { title: 'فصل اختبار', content: 'محتوى' });
   assert.strictEqual(created.status, 201);
   assert.strictEqual(created.data.status, 'draft');
-  const id = created.data.id;
+  const { id } = created.data;
 
   const forbidden = await call(otherSupervisor.token, 'POST', `/chapters/${id}/review`, { status: 'approved', feedback: '' });
   assert.strictEqual(forbidden.status, 403);
@@ -130,6 +108,10 @@ test('chapter workflow: draft, submit, corrections, resubmit, approve', async ()
   await call(student.token, 'POST', `/chapters/${id}/submit`);
   const corrections = await call(supervisor.token, 'POST', `/chapters/${id}/review`, { status: 'corrections', feedback: 'صحح التوثيق' });
   assert.strictEqual(corrections.data.status, 'corrections');
+
+  const edited = await call(student.token, 'PUT', `/chapters/${id}`, { content: 'محتوى مصحَّح' });
+  assert.strictEqual(edited.status, 200);
+  assert.strictEqual(edited.data.content, 'محتوى مصحَّح');
 
   const resubmit = await call(student.token, 'POST', `/chapters/${id}/submit`);
   assert.strictEqual(resubmit.data.status, 'submitted');
@@ -152,20 +134,19 @@ test('documents: request, admin validation, certified download', async () => {
 
   const validated = await call(admin.token, 'POST', `/documents/requests/${requested.data.id}/validate`);
   assert.strictEqual(validated.data.status, 'validated');
-  assert.ok(validated.data.certificationCode.startsWith('BOUSSALA-'));
+  assert.match(validated.data.certificationCode, /^BOUSSALA-[0-9A-F]{10}$/);
 
-  const download = await fetch(`${base}/api/documents/certified/${requested.data.id}/download?token=${student.token}`);
+  const download = await raw('GET', `/api/documents/certified/${requested.data.id}/download`, { token: student.token });
   assert.strictEqual(download.status, 200);
-  const text = await download.text();
-  assert.ok(text.includes(validated.data.certificationCode));
-  assert.ok(text.includes('ستي نور الهدى'));
+  assert.ok(download.text.includes(validated.data.certificationCode));
+  assert.ok(download.text.includes('ستي نور الهدى'));
 });
 
 test('library: references search, add and permissions', async () => {
   const student = await login('nour');
   const library = await login('library');
 
-  const search = await call(student.token, 'GET', '/references?q=حمشو');
+  const search = await call(student.token, 'GET', `/references?q=${encodeURIComponent('حمشو')}`);
   assert.strictEqual(search.data.length, 1);
   assert.strictEqual(search.data[0].authors, 'حمشو، أحمد');
 
@@ -176,7 +157,7 @@ test('library: references search, add and permissions', async () => {
     title: 'مرجع تجريبي', authors: 'اختبار، أحمد', year: 2024, source: 'مجلة اختبار', type: 'مقال',
   });
   assert.strictEqual(added.status, 201);
-  const found = await call(student.token, 'GET', '/references?q=مرجع تجريبي');
+  const found = await call(student.token, 'GET', `/references?q=${encodeURIComponent('مرجع تجريبي')}`);
   assert.strictEqual(found.data.length, 1);
 });
 
@@ -200,8 +181,8 @@ test('groups: tasks, group chat and access control', async () => {
   assert.strictEqual(detail.status, 200);
   assert.strictEqual(detail.data.members.length, 2);
 
-  const forbidden = await call(otherStudent.token, 'GET', '/groups/g1');
-  assert.strictEqual(forbidden.status, 403);
+  const hidden = await call(otherStudent.token, 'GET', '/groups/g1');
+  assert.strictEqual(hidden.status, 404);
 
   const task = await call(student.token, 'POST', '/groups/g1/tasks', { title: 'مهمة اختبار', assigneeId: 'u_std1' });
   assert.strictEqual(task.status, 201);
@@ -221,7 +202,7 @@ test('BMC canvas: student edit and supervisor read', async () => {
   const saved = await call(student.token, 'PUT', '/bmc/mine', { blocks: { revenueStreams: 'اشتراكات الجامعات' } });
   assert.strictEqual(saved.status, 200);
   assert.strictEqual(saved.data.blocks.revenueStreams, 'اشتراكات الجامعات');
-  assert.strictEqual(saved.data.blocks.customerSegments.includes('الطلبة'), true);
+  assert.ok(saved.data.blocks.customerSegments.includes('الطلبة'));
 
   const read = await call(supervisor.token, 'GET', '/bmc/mine?studentId=u_std1');
   assert.strictEqual(read.status, 200);
@@ -256,9 +237,10 @@ test('admin: create user, assign supervisor, calendar event', async () => {
   assert.strictEqual(forbidden.status, 403);
 
   const user = await call(admin.token, 'POST', '/users', {
-    username: 'teststudent', password: '123456', name: 'طالب اختبار', role: 'student', track: 'startup',
+    username: 'teststudent', password: 'Str0ng-Pass-9', name: 'طالب اختبار', role: 'student', track: 'startup',
   });
   assert.strictEqual(user.status, 201);
+  assert.strictEqual(user.data.passwordHash, undefined);
 
   const assign = await call(admin.token, 'POST', '/admin/assign', { studentId: user.data.id, supervisorId: 'u_sup2' });
   assert.strictEqual(assign.status, 200);
@@ -277,4 +259,9 @@ test('notifications are returned for the student', async () => {
   assert.strictEqual(status, 200);
   assert.ok(Array.isArray(data));
   assert.ok(data.length > 0);
+  assert.ok(data.every((n) => typeof n.id === 'string' && typeof n.actionable === 'boolean'));
+});
+
+test('the demo password is never the literal default from the old code base', () => {
+  assert.notStrictEqual(TEST_PASSWORD, '123456');
 });

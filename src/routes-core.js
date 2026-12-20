@@ -1,199 +1,181 @@
+'use strict';
 const express = require('express');
 const store = require('./store');
 const { requireAuth, requireRole } = require('./middleware');
-const { asyncH, id, now, publicUser, supervisorOf, studentsOf } = require('./helpers');
+const { asyncH, badRequest, conflict, notFound, forbidden } = require('./errors');
+const { id, now, publicUser, minimalUser } = require('./helpers');
+const { validate, str, num, bool, oneOf, isoDate, id: idRule } = require('./validate');
+const passwords = require('./passwords');
+const sessions = require('./sessions');
+const policy = require('./policy');
+const { audit, who } = require('./audit');
+const { buildDashboard } = require('./services/dashboard');
+const { buildNotifications } = require('./services/notifications');
 
 const router = express.Router();
 router.use(requireAuth);
 
+const ROLES = ['student', 'supervisor', 'admin', 'library'];
+const TRACKS = ['licence', 'startup'];
+
+/* ------------------------------ المستخدمون ------------------------------ */
+
 router.get('/users', asyncH((req, res) => {
+  const q = validate(req.query, { role: oneOf(ROLES, { label: 'الدور' }), mine: oneOf(['1'], { label: 'mine' }) });
   const db = store.load();
-  let users = db.users;
-  if (req.query.role) users = users.filter((u) => u.role === req.query.role);
-  if (req.user.role === 'supervisor' && req.query.mine === '1') {
-    const ids = studentsOf(db, req.user.id).map((u) => u.id);
-    users = users.filter((u) => ids.includes(u.id));
+  if (req.user.role === 'admin') {
+    return res.json(db.users.filter((u) => !q.role || u.role === q.role).map(publicUser));
   }
-  res.json(users.map(publicUser));
+  // غير الإدارة: لا يرون إلا من تربطهم بهم علاقة إشراف أو فوج، وبحقول أدنى.
+  let visible = policy.contactsOf(db, req.user);
+  if (req.user.role === 'supervisor' && q.mine === '1') visible = policy.studentsOf(db, req.user.id);
+  return res.json(visible.filter((u) => !q.role || u.role === q.role).map(minimalUser));
 }));
 
 router.post('/users', requireRole('admin'), asyncH((req, res) => {
-  const { username, password, name, role, track } = req.body || {};
-  if (!username || !password || !name || !role) {
-    return res.status(400).json({ error: 'username, password, name, role حقول مطلوبة' });
-  }
+  const body = validate(req.body, {
+    username: str({ label: 'اسم المستخدم', required: true, min: 3, max: 32, lower: true, pattern: /^[a-z0-9._-]+$/, patternMessage: 'اسم المستخدم: أحرف لاتينية صغيرة وأرقام و . _ - فقط' }),
+    password: str({ label: 'كلمة المرور', required: true, max: 128, trim: false }),
+    name: str({ label: 'الاسم الكامل', required: true, max: 100 }),
+    role: oneOf(ROLES, { label: 'الدور', required: true }),
+    track: oneOf(TRACKS, { label: 'المسار' }),
+    title: str({ label: 'الصفة', max: 100 }),
+  });
+  const weak = passwords.checkPasswordPolicy(body.password, { username: body.username });
+  if (weak) throw badRequest(weak);
   const db = store.load();
-  if (db.users.some((u) => u.username === username)) {
-    return res.status(409).json({ error: 'اسم المستخدم مستعمل بالفعل' });
-  }
-  const user = { id: id(), username, password, name, role };
-  if (role === 'student') user.track = track === 'startup' ? 'startup' : 'licence';
+  if (db.users.some((u) => u.username.toLowerCase() === body.username)) throw conflict('اسم المستخدم مستعمل بالفعل');
+
+  const user = {
+    id: id(), username: body.username, name: body.name, role: body.role,
+    passwordHash: passwords.hashPasswordSync(body.password), mustChangePassword: true,
+  };
+  if (body.role === 'student') user.track = body.track || 'licence';
+  if (body.role === 'supervisor' && body.title) user.title = body.title;
   db.users.push(user);
   store.save();
+  audit('user_created', { ...who(req), targetId: user.id, role: user.role });
   res.status(201).json(publicUser(user));
 }));
 
+function hasDependents(db, userId) {
+  return db.assignments.some((a) => a.studentId === userId || a.supervisorId === userId)
+    || db.groups.some((g) => g.studentIds.includes(userId) || g.supervisorId === userId)
+    || db.chapters.some((c) => c.studentId === userId)
+    || db.meetings.some((m) => m.studentId === userId || m.supervisorId === userId)
+    || db.evaluations.some((e) => e.studentId === userId || e.supervisorId === userId);
+}
+
 router.patch('/users/:userId', requireRole('admin'), asyncH((req, res) => {
+  const body = validate(req.body, {
+    name: str({ label: 'الاسم', max: 100 }),
+    role: oneOf(ROLES, { label: 'الدور' }),
+    track: oneOf(TRACKS, { label: 'المسار' }),
+    title: str({ label: 'الصفة', max: 100 }),
+    disabled: bool({ label: 'تعطيل الحساب' }),
+  });
   const db = store.load();
   const user = db.users.find((u) => u.id === req.params.userId);
-  if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
-  const { name, role, track } = req.body || {};
-  if (name) user.name = name;
-  if (role) user.role = role;
-  if (track && user.role === 'student') user.track = track;
+  if (!user) throw notFound('المستخدم غير موجود');
+  const self = user.id === req.user.id;
+
+  if (body.name) user.name = body.name;
+  if (body.title !== undefined && user.role === 'supervisor') user.title = body.title;
+  if (body.role && body.role !== user.role) {
+    if (self) throw forbidden('لا يمكنك تغيير دورك الخاص');
+    if (hasDependents(db, user.id)) throw conflict('لا يمكن تغيير دور مستخدم لديه بيانات مرتبطة (إشراف، فصول، لقاءات...)');
+    user.role = body.role;
+    if (user.role === 'student') user.track = user.track || 'licence'; else delete user.track;
+    audit('user_role_changed', { ...who(req), targetId: user.id, role: user.role });
+  }
+  if (body.track && user.role === 'student') user.track = body.track;
+  if (body.disabled !== undefined && Boolean(user.disabled) !== body.disabled) {
+    if (self) throw forbidden('لا يمكنك تعطيل حسابك الخاص');
+    if (body.disabled) {
+      user.disabled = true;
+      sessions.revokeAllForUser(db, user.id);
+    } else {
+      delete user.disabled;
+    }
+    audit(body.disabled ? 'user_disabled' : 'user_enabled', { ...who(req), targetId: user.id });
+  }
   store.save();
   res.json(publicUser(user));
 }));
 
+router.post('/users/:userId/reset-password', requireRole('admin'), asyncH((req, res) => {
+  const { password } = validate(req.body, { password: str({ label: 'كلمة المرور الجديدة', required: true, max: 128, trim: false }) });
+  const db = store.load();
+  const user = db.users.find((u) => u.id === req.params.userId);
+  if (!user) throw notFound('المستخدم غير موجود');
+  const weak = passwords.checkPasswordPolicy(password, { username: user.username });
+  if (weak) throw badRequest(weak);
+  user.passwordHash = passwords.hashPasswordSync(password);
+  user.mustChangePassword = true;
+  sessions.revokeAllForUser(db, user.id, user.id === req.user.id ? req.sessionKey : undefined);
+  store.save();
+  audit('password_reset_by_admin', { ...who(req), targetId: user.id });
+  res.json({ ok: true });
+}));
+
 router.post('/admin/assign', requireRole('admin'), asyncH((req, res) => {
-  const { studentId, supervisorId } = req.body || {};
+  const { studentId, supervisorId } = validate(req.body, {
+    studentId: idRule({ label: 'الطالب', required: true }),
+    supervisorId: idRule({ label: 'المشرف', required: true }),
+  });
   const db = store.load();
   const student = db.users.find((u) => u.id === studentId && u.role === 'student');
-  const supervisor = db.users.find((u) => u.id === supervisorId && u.role === 'supervisor');
-  if (!student || !supervisor) return res.status(400).json({ error: 'الطالب أو المشرف غير موجود' });
+  const supervisor = db.users.find((u) => u.id === supervisorId && u.role === 'supervisor' && !u.disabled);
+  if (!student || !supervisor) throw badRequest('الطالب أو المشرف غير موجود');
   db.assignments = db.assignments.filter((a) => a.studentId !== studentId);
   db.assignments.push({ studentId, supervisorId });
   store.save();
+  audit('supervisor_assigned', { ...who(req), studentId, supervisorId });
   res.json({ ok: true, assignment: { studentId, supervisorId } });
 }));
 
+/* ------------------------------ لوحة المتابعة والتنبيهات ------------------------------ */
+
 router.get('/dashboard', asyncH((req, res) => {
-  const db = store.load();
-  const me = req.user;
-  const upcoming = (items, dateField, n = 3) => items
-    .filter((x) => new Date(x[dateField]) >= new Date())
-    .sort((a, b) => new Date(a[dateField]) - new Date(b[dateField])).slice(0, n);
-  const unread = (list) => list.filter((m) => m.toId === me.id && !(m.readBy || []).includes(me.id)).length;
-
-  if (me.role === 'student') {
-    const chapters = db.chapters.filter((c) => c.studentId === me.id);
-    const byStatus = (s) => chapters.filter((c) => c.status === s).length;
-    const meetings = db.meetings.filter((m) => m.studentId === me.id && m.status !== 'cancelled');
-    const group = me.groupId ? db.groups.find((g) => g.id === me.groupId) : null;
-    const tasks = group ? db.groupTasks.filter((t) => t.groupId === group.id) : [];
-    const evaluations = db.evaluations.filter((e) => e.studentId === me.id);
-    return res.json({
-      role: me.role,
-      chapters: {
-        total: chapters.length, approved: byStatus('approved'), corrections: byStatus('corrections'),
-        submitted: byStatus('submitted'), draft: byStatus('draft'),
-      },
-      upcomingMeetings: upcoming(meetings, 'date'),
-      unreadMessages: unread(db.messages),
-      pendingDocuments: db.documentRequests.filter((d) => d.studentId === me.id && d.status === 'pending').length,
-      groupTasks: { total: tasks.length, done: tasks.filter((t) => t.done).length },
-      evaluationsAvg: evaluations.length
-        ? Math.round((evaluations.reduce((s, e) => s + e.score, 0) / evaluations.length) * 10) / 10 : null,
-      nextEvents: upcoming(db.calendarEvents, 'date'),
-    });
-  }
-
-  if (me.role === 'supervisor') {
-    const students = studentsOf(db, me.id);
-    const studentIds = students.map((s) => s.id);
-    const chapters = db.chapters.filter((c) => studentIds.includes(c.studentId));
-    const meetings = db.meetings.filter((m) => m.supervisorId === me.id && m.status !== 'cancelled');
-    return res.json({
-      role: me.role,
-      students: students.length,
-      toReview: chapters.filter((c) => c.status === 'submitted').length,
-      correctionsSent: chapters.filter((c) => c.status === 'corrections').length,
-      upcomingMeetings: upcoming(meetings, 'date'),
-      meetingRequests: meetings.filter((m) => m.status === 'pending').length,
-      unreadMessages: unread(db.messages),
-      nextEvents: upcoming(db.calendarEvents, 'date'),
-    });
-  }
-
-  if (me.role === 'admin') {
-    const countByRole = (r) => db.users.filter((u) => u.role === r).length;
-    return res.json({
-      role: me.role,
-      users: {
-        total: db.users.length, students: countByRole('student'),
-        supervisors: countByRole('supervisor'), library: countByRole('library'),
-      },
-      pendingDocuments: db.documentRequests.filter((d) => d.status === 'pending').length,
-      groups: db.groups.length,
-      nextEvents: upcoming(db.calendarEvents, 'date'),
-    });
-  }
-
-  res.json({ role: me.role, references: db.references.length, nextEvents: upcoming(db.calendarEvents, 'date') });
+  res.json(buildDashboard(store.load(), req.user));
 }));
 
 router.get('/notifications', asyncH((req, res) => {
-  const db = store.load();
-  const me = req.user;
-  const items = [];
-  const push = (type, text, date, link) => items.push({ id: id(), type, text, date, link });
-
-  db.messages.filter((m) => m.toId === me.id && !(m.readBy || []).includes(me.id))
-    .slice(-5).forEach((m) => {
-      const from = db.users.find((u) => u.id === m.fromId);
-      push('message', `رسالة جديدة من ${from ? from.name : 'مستخدم'}`, m.createdAt, '/messages');
-    });
-
-  const myMeetings = db.meetings.filter((m) =>
-    (m.studentId === me.id || m.supervisorId === me.id) && m.status !== 'cancelled');
-  myMeetings.filter((m) => m.status === 'pending').slice(-3).forEach((m) => {
-    push('meeting', `طلب لقاء: ${m.title}`, m.createdAt, '/meetings');
-  });
-  myMeetings.filter((m) => new Date(m.date) >= new Date()).slice(0, 2).forEach((m) => {
-    push('meeting', `لقاء قادم: ${m.title}`, m.date, '/meetings');
-  });
-
-  if (me.role === 'student') {
-    db.chapters.filter((c) => c.studentId === me.id && ['approved', 'corrections'].includes(c.status))
-      .slice(-3).forEach((c) => {
-        push('chapter', c.status === 'approved' ? `تم اعتماد: ${c.title}` : `تصحيحات مطلوبة: ${c.title}`, c.updatedAt, '/chapters');
-      });
-    db.documentRequests.filter((d) => d.studentId === me.id && d.status === 'validated')
-      .slice(-3).forEach((d) => {
-        const t = db.documentTemplates.find((x) => x.id === d.templateId);
-        push('document', `تم تصديق وثيقة: ${t ? t.name : ''}`, d.validatedAt, '/documents');
-      });
-  }
-
-  if (me.role === 'supervisor') {
-    const studentIds = studentsOf(db, me.id).map((s) => s.id);
-    db.chapters.filter((c) => studentIds.includes(c.studentId) && c.status === 'submitted')
-      .slice(-3).forEach((c) => {
-        const s = db.users.find((u) => u.id === c.studentId);
-        push('chapter', `فصل بانتظار المراجعة من ${s ? s.name : 'طالب'}`, c.submittedAt, '/chapters');
-      });
-  }
-
-  if (me.role === 'admin') {
-    db.documentRequests.filter((d) => d.status === 'pending').slice(-3).forEach((d) => {
-      const s = db.users.find((u) => u.id === d.studentId);
-      push('document', `طلب وثيقة بانتظار التصديق من ${s ? s.name : 'طالب'}`, d.createdAt, '/admin');
-    });
-  }
-
-  db.calendarEvents.filter((e) => new Date(e.date) >= new Date()).slice(0, 3).forEach((e) => {
-    push('event', `رزنامة: ${e.title}`, e.date, '/calendar');
-  });
-
-  items.sort((a, b) => new Date(b.date) - new Date(a.date));
-  res.json(items.slice(0, 15));
+  res.json(buildNotifications(store.load(), req.user));
 }));
 
+/* ------------------------------ الرزنامة ------------------------------ */
+
 router.get('/calendar/events', asyncH((req, res) => {
-  const db = store.load();
-  const events = [...db.calendarEvents].sort((a, b) => new Date(a.date) - new Date(b.date));
+  const events = [...store.load().calendarEvents].sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
   res.json(events);
 }));
 
 router.post('/calendar/events', requireRole('admin'), asyncH((req, res) => {
-  const { title, date, description } = req.body || {};
-  if (!title || !date) return res.status(400).json({ error: 'العنوان والتاريخ مطلوبان' });
+  const body = validate(req.body, {
+    title: str({ label: 'العنوان', required: true, max: 150 }),
+    date: isoDate({ label: 'التاريخ', required: true }),
+    description: str({ label: 'الوصف', max: 1000, multiline: true }),
+  });
   const db = store.load();
-  const event = { id: id(), title, date, description: description || '' };
+  const event = { id: id(), title: body.title, date: body.date, description: body.description || '' };
   db.calendarEvents.push(event);
   store.save();
+  audit('calendar_event_created', { ...who(req), eventId: event.id });
   res.status(201).json(event);
 }));
+
+router.delete('/calendar/events/:eventId', requireRole('admin'), asyncH((req, res) => {
+  const db = store.load();
+  const before = db.calendarEvents.length;
+  db.calendarEvents = db.calendarEvents.filter((e) => e.id !== req.params.eventId);
+  if (db.calendarEvents.length === before) throw notFound('الحدث غير موجود');
+  store.save();
+  audit('calendar_event_deleted', { ...who(req), eventId: req.params.eventId });
+  res.json({ ok: true });
+}));
+
+/* ------------------------------ التقييمات ------------------------------ */
 
 router.get('/evaluations', asyncH((req, res) => {
   const db = store.load();
@@ -201,6 +183,7 @@ router.get('/evaluations', asyncH((req, res) => {
   if (req.user.role === 'student') list = list.filter((e) => e.studentId === req.user.id);
   else if (req.user.role === 'supervisor') list = list.filter((e) => e.supervisorId === req.user.id);
   else if (req.user.role !== 'admin') list = [];
+  list = [...list].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   res.json(list.map((e) => ({
     ...e,
     studentName: (db.users.find((u) => u.id === e.studentId) || {}).name,
@@ -209,16 +192,17 @@ router.get('/evaluations', asyncH((req, res) => {
 }));
 
 router.post('/evaluations', requireRole('supervisor'), asyncH((req, res) => {
-  const { studentId, score, comment, period } = req.body || {};
+  const body = validate(req.body, {
+    studentId: idRule({ label: 'الطالب', required: true }),
+    score: num({ label: 'النقاط', required: true, min: 0, max: 20 }),
+    period: str({ label: 'الفترة', max: 60 }),
+    comment: str({ label: 'التعليق', max: 2000, multiline: true }),
+  });
   const db = store.load();
-  const allowed = db.assignments.some((a) => a.studentId === studentId && a.supervisorId === req.user.id);
-  if (!allowed) return res.status(403).json({ error: 'هذا الطالب ليس ضمن إشرافك' });
-  if (typeof score !== 'number' || score < 0 || score > 20) {
-    return res.status(400).json({ error: 'النقاط يجب أن تكون بين 0 و20' });
-  }
+  if (!policy.isAssigned(db, body.studentId, req.user.id)) throw forbidden('هذا الطالب ليس ضمن إشرافك');
   const evaluation = {
-    id: id(), studentId, supervisorId: req.user.id, score,
-    comment: comment || '', period: period || '', createdAt: now(),
+    id: id(), studentId: body.studentId, supervisorId: req.user.id, score: body.score,
+    comment: body.comment || '', period: body.period || '', createdAt: now(),
   };
   db.evaluations.push(evaluation);
   store.save();
