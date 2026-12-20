@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="بوصلة">
+  <circle cx="32" cy="32" r="29" fill="#0b4f6c"/>
+  <circle cx="32" cy="32" r="25" fill="none" stroke="#e3f0f6" stroke-width="1.5"/>
+  <path d="M32 9 38 32 32 55 26 32Z" fill="#e3f0f6"/>
+  <path d="M32 9 38 32H26Z" fill="#d9a441"/>
+  <circle cx="32" cy="32" r="3" fill="#0b4f6c"/>
+</svg>
